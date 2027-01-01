@@ -367,22 +367,38 @@ func (h *ResponsesHandler) handleResponsesThin(w http.ResponseWriter, r *http.Re
 			}
 
 			runStatus := "completed"
-			copyResponseHeaders(w.Header(), resp.Header)
-			w.Header().Set("OpenAI-Model", req.Model)
 			// Some upstream official /responses streams arrive as SSE payloads without a
 			// reliable text/event-stream content type. When the caller requested
 			// stream=true, prefer the SSE path so response.completed usage is not lost.
 			streamResponse := req.Stream || isEventStreamResponse(resp.Header)
 			if streamResponse {
+				firstChunk, preErr := readFirstStreamChunk(resp.Body)
+				if preErr != nil {
+					runStatus = runStatusForErrorClass(classifyRunError(preErr))
+					logFailureSummary("responses", conversationID, account.ID, account.AccountName, "read_stream_pre_output", startedAt, preErr)
+					persistUsageEvent(r.Context(), h.usage, account, "responses", req.Model, runStatus, usage.Snapshot{AccountID: account.ID}, startedAt)
+					_ = resp.Body.Close()
+					lastErr = preErr
+					if shouldFailoverOnThinError(preErr) {
+						h.invalidateStickyOnThinError(stickyScope, account.ID, preErr)
+						if attemptIndex+1 < maxAttempts {
+							continue
+						}
+						break
+					}
+					writeThinGatewayFailure(w, true, http.StatusBadGateway, preErr)
+					return
+				}
 				collector := newResponsesUsageCollector(account.ID)
+				copyResponseHeaders(w.Header(), resp.Header)
+				w.Header().Set("OpenAI-Model", req.Model)
 				w.WriteHeader(resp.StatusCode)
-				if err := copyResponseStreamWithObserver(w, resp.Body, collector.Observe); err != nil {
+				if err := copyResponseStreamWithObserver(w, io.MultiReader(bytes.NewReader(firstChunk), resp.Body), collector.Observe); err != nil {
 					runStatus = runStatusForErrorClass(classifyRunError(err))
 					logFailureSummary("responses", conversationID, account.ID, account.AccountName, "read_stream", startedAt, err)
 					persistUsageEvent(r.Context(), h.usage, account, "responses", req.Model, runStatus, usage.Snapshot{AccountID: account.ID}, startedAt)
 					_ = resp.Body.Close()
 					h.invalidateStickyOnThinStatus(stickyScope, account.ID, runStatus)
-					writeThinGatewayFailure(w, true, http.StatusBadGateway, err)
 					return
 				}
 				_ = resp.Body.Close()
@@ -392,6 +408,8 @@ func (h *ResponsesHandler) handleResponsesThin(w http.ResponseWriter, r *http.Re
 				h.recordSuccessfulThinRoute(r.Context(), stickyScope, account)
 				return
 			}
+			copyResponseHeaders(w.Header(), resp.Header)
+			w.Header().Set("OpenAI-Model", req.Model)
 
 			responseBody, err := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -429,12 +447,16 @@ func (h *ResponsesHandler) handleResponsesThin(w http.ResponseWriter, r *http.Re
 		_, _ = w.Write(fallbackBody)
 		return
 	}
-	if errors.Is(lastErr, errThinGatewayNoHealthyCandidate) || errors.Is(lastErr, errThinGatewayRequiresResponsesAccount) {
+	if errors.Is(lastErr, errThinGatewayRequiresResponsesAccount) {
+		writeThinGatewayUnsupported(w, lastErr.Error())
+		return
+	}
+	if errors.Is(lastErr, errThinGatewayNoHealthyCandidate) {
 		if quotaProtected {
 			writeQuotaProtected(w)
 			return
 		}
-		writeThinGatewayUnsupported(w, lastErr.Error())
+		writeThinGatewayNoHealthyCandidate(w, req.Stream, lastErr.Error())
 		return
 	}
 	writeThinGatewayFailure(w, req.Stream, http.StatusBadGateway, lastErr)
@@ -949,6 +971,54 @@ func writeThinGatewayUnsupported(w http.ResponseWriter, message string) {
 			"message": message,
 		},
 	})
+}
+
+func writeThinGatewayNoHealthyCandidate(w http.ResponseWriter, stream bool, message string) {
+	if stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		payload, marshalErr := json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "server_error",
+				"code":    "no_healthy_responses_account",
+				"message": message,
+			},
+		})
+		if marshalErr == nil {
+			_, _ = w.Write([]byte("data: " + string(payload) + "\n\n"))
+		}
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		return
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": map[string]any{
+			"type":    "server_error",
+			"code":    "no_healthy_responses_account",
+			"message": message,
+		},
+	})
+}
+
+func readFirstStreamChunk(body io.Reader) ([]byte, error) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			return chunk, nil
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, errors.New("upstream stream closed before first byte")
+			}
+			return nil, err
+		}
+	}
 }
 
 func (h *ResponsesHandler) buildCandidates(accountList []accounts.Account) []routing.Candidate {
